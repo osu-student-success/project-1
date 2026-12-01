@@ -31,4 +31,4 @@ jobs:
         run: python dropout-model.py
 
       - name: Score a sample student
-        run: python predict-student.py 1001
+        run: python predict-student.py 0032EDDD788EE3CA
