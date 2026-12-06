@@ -32,3 +32,6 @@ jobs:
 
       - name: Score a sample student
         run: python predict-student.py 0032EDDD788EE3CA
+
+      - name: Test model
+        run: python test-model.py
