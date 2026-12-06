@@ -17,20 +17,20 @@ from matplotlib.colors import Normalize
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import (
-    accuracy_score,
-    balanced_accuracy_score,
-    classification_report,
-    roc_auc_score,
-)
-from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
 ROOT = Path(__file__).resolve().parent
+#DEFAULT_DATA = ROOT / "data" / "NDA" / "combined-dataset.xlsx"
 DEFAULT_DATA = ROOT / "data" / "FAKE-combined-dataset.xlsx"
-DEFAULT_MODEL = ROOT / "models" / "retention-rf-fake-combined.joblib"
+#DEFAULT_MODEL = ROOT / "models" / "retention-rf.joblib"
+DEFAULT_MODEL = ROOT / "models" / "FAKE-retention-rf.joblib"
 OUTPUT_DIR = ROOT / "outputs"
+
+# Fit on entry years through 2024. The 2025 cohort is scored later by test-model.py.
+TRAIN_THROUGH_YEAR = 2024
+TEST_YEAR = 2025
+DECISION_THRESHOLD = 0.5
 
 # 1 means the student enrolled in the fall one year after entry.
 TARGET = "not_retained"
@@ -149,6 +149,42 @@ def cohort_label(value: object) -> str:
     return f"Fall {text[:4]}"
 
 
+def cohort_year(value: object) -> int | None:
+    """Entry year from a term code. 202401 is fall 2024; a bare year is left as-is."""
+    if pd.isna(value):
+        return None
+    number = int(value)
+    if number >= 10000:
+        return number // 100
+    return number
+
+
+def split_students(
+    students: pd.DataFrame,
+    train_through_year: int,
+    test_year: int,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Train on entry years through train_through_year. Hold out test_year. Drop the rest."""
+    if test_year <= train_through_year:
+        raise SystemExit(
+            f"The test year ({test_year}) has to come after the last training year ({train_through_year})."
+        )
+
+    years = pd.to_numeric(students["cohort"].map(cohort_year), errors="coerce")
+    train_mask = years.le(train_through_year).fillna(False)
+    test_mask = years.eq(test_year).fillna(False)
+    train = students.loc[train_mask].copy()
+    test = students.loc[test_mask].copy()
+    unused = students.loc[~train_mask & ~test_mask].copy()
+    if train.empty:
+        found = ", ".join(str(int(year)) for year in sorted(years.dropna().unique())) or "none"
+        raise SystemExit(
+            f"No students with an entry year through {train_through_year}. "
+            f"Entry years in the file: {found}."
+        )
+    return train, test, unused
+
+
 def open_workbook(path: Path) -> tuple[pd.ExcelFile, Path | None]:
     try:
         return pd.ExcelFile(path), None
@@ -200,7 +236,15 @@ def load_course_rows(path: Path) -> pd.DataFrame:
     return frame
 
 
-def student_table(rows: pd.DataFrame) -> pd.DataFrame:
+def labeled_students(students: pd.DataFrame) -> pd.DataFrame:
+    """Keep students whose fall-to-fall outcome is already 0 or 1."""
+    known = students["retained"].isin([0, 1])
+    labeled = students.loc[known].copy()
+    labeled["not_retained"] = (labeled["retained"] == 0).astype(int)
+    return labeled.reset_index(drop=True)
+
+
+def student_table(rows: pd.DataFrame, labeled_only: bool = True) -> pd.DataFrame:
     """One row per student, using only the fall, winter, and spring of the entry year."""
     entry_year = rows[rows["PAST_TERM"].between(rows["COHORT"], rows["COHORT"] + 2)].copy()
     if entry_year.empty:
@@ -217,9 +261,6 @@ def student_table(rows: pd.DataFrame) -> pd.DataFrame:
         )
         .reset_index()
     )
-    known = students["retained"].isin([0, 1])
-    students = students.loc[known].copy()
-    students["not_retained"] = (students["retained"] == 0).astype(int)
     students["admit_college"] = as_text(students["admit_college"])
 
     terms = (
@@ -267,7 +308,14 @@ def student_table(rows: pd.DataFrame) -> pd.DataFrame:
     students = students.merge(dfw_rate, on=ID_COLUMN, how="left")
     students["first_term_dfw"] = students["first_term_dfw"].fillna(0).astype(int)
     students["first_year_dfw_rate"] = students["first_year_dfw_rate"].fillna(0)
-    return students.reset_index(drop=True)
+    students = students.reset_index(drop=True)
+    if labeled_only:
+        return labeled_students(students)
+
+    students["not_retained"] = pd.Series(pd.NA, index=students.index, dtype="Int64")
+    known = students["retained"].isin([0, 1])
+    students.loc[known, "not_retained"] = (students.loc[known, "retained"] == 0).astype(int)
+    return students
 
 
 def feature_frame(students: pd.DataFrame) -> pd.DataFrame:
@@ -311,45 +359,49 @@ def build_pipeline() -> Pipeline:
     return Pipeline([("preprocess", preprocessor), ("forest", forest)])
 
 
-def train(data_path: Path, model_path: Path) -> tuple[Pipeline, dict, pd.DataFrame, pd.DataFrame]:
+def train(
+    data_path: Path,
+    model_path: Path,
+    train_through_year: int = TRAIN_THROUGH_YEAR,
+    test_year: int = TEST_YEAR,
+) -> tuple[Pipeline, dict, pd.DataFrame, pd.DataFrame]:
+    """Fit on labeled students through train_through_year. Leave test_year untouched."""
     rows = load_course_rows(data_path)
-    students = student_table(rows)
-    features = feature_frame(students)
-    target = students[TARGET].astype(int)
-
-    x_train, x_test, y_train, y_test = train_test_split(
-        features,
-        target,
-        test_size=0.2,
-        random_state=42,
-        stratify=target,
+    students = student_table(rows, labeled_only=False)
+    train_students, test_students, unused_students = split_students(
+        students,
+        train_through_year,
+        test_year,
     )
+    fit_students = labeled_students(train_students)
+    if fit_students.empty:
+        raise SystemExit(
+            f"No students with a known retention flag in entry years through {train_through_year}."
+        )
+    labeled_test = labeled_students(test_students)
+    features = feature_frame(fit_students)
+    target = fit_students[TARGET].astype(int)
 
     pipeline = build_pipeline()
-    pipeline.fit(x_train, y_train)
+    pipeline.fit(features, target)
 
-    probabilities = pipeline.predict_proba(x_test)[:, 1]
-    predictions = (probabilities >= 0.5).astype(int)
-    metrics = {
+    train_years = sorted(int(year) for year in fit_students["cohort"].map(cohort_year).dropna().unique())
+    unused_years = sorted(
+        int(year) for year in unused_students["cohort"].map(cohort_year).dropna().unique()
+    )
+    summary = {
         "students": int(len(students)),
-        "train_rows": int(len(x_train)),
-        "test_rows": int(len(x_test)),
-        "retention_rate": float(students["retained"].mean()),
+        "train_students": int(len(fit_students)),
+        "test_students": int(len(test_students)),
+        "test_labeled": int(len(labeled_test)),
+        "unused_students": int(len(unused_students)),
+        "train_through_year": int(train_through_year),
+        "test_year": int(test_year),
+        "train_years": train_years,
+        "unused_years": unused_years,
+        "retention_rate": float(fit_students["retained"].mean()),
         "not_retained_rate": float(target.mean()),
-        "accuracy": float(accuracy_score(y_test, predictions)),
-        "balanced_accuracy": float(balanced_accuracy_score(y_test, predictions)),
-        "roc_auc": float(roc_auc_score(y_test, probabilities)),
-        "report": classification_report(
-            y_test,
-            predictions,
-            target_names=["retained", "not retained"],
-            digits=2,
-            zero_division=0,
-        ),
     }
-
-    held_out = students.loc[x_test.index].copy()
-    held_out["not_retained_likelihood_pct"] = (probabilities * 100).round(1)
 
     model_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(
@@ -359,10 +411,16 @@ def train(data_path: Path, model_path: Path) -> tuple[Pipeline, dict, pd.DataFra
             "categorical": CATEGORICAL,
             "numeric": NUMERIC,
             "target": TARGET,
+            "train_through_year": int(train_through_year),
+            "test_year": int(test_year),
+            "decision_threshold": DECISION_THRESHOLD,
+            "train_students": int(len(fit_students)),
+            "train_not_retained_rate": float(target.mean()),
+            "data_path": str(data_path.resolve()),
         },
         model_path,
     )
-    return pipeline, metrics, held_out, rows
+    return pipeline, summary, labeled_students(students), rows
 
 
 def load_pipeline(model_path: Path, data_path: Path) -> Pipeline:
@@ -458,7 +516,7 @@ def draw_cohort_chart(students: pd.DataFrame, destination: Path) -> None:
     )
     _footer(
         figure,
-        "Each bar is one entry cohort. The number under the percent is the student count. Fake combined dataset.",
+        "Each bar is one entry cohort. The number under the percent is the student count. Combined workbook.",
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(destination, dpi=140)
@@ -556,7 +614,7 @@ def draw_gpa_heatmap(students: pd.DataFrame, destination: Path) -> pd.DataFrame:
         "Each cell is the share retained. The second line is the number of students.",
         (
             f"Cells with fewer than {MIN_HEATMAP_STUDENTS} students are shown as a count only. "
-            f"{omitted} students are missing a GPA and are left out. Fake combined dataset."
+            f"{omitted} students are missing a GPA and are left out. Combined workbook."
         ),
         destination,
         "High school GPA",
@@ -598,7 +656,7 @@ def draw_course_heatmap(rows: pd.DataFrame, destination: Path) -> pd.DataFrame:
         "Each student is counted once per course, using the earliest grade in that entry year.",
         (
             f"The eight courses with at least {MIN_COURSE_STUDENTS} students are shown. "
-            f"Cells with fewer than {MIN_HEATMAP_STUDENTS} students are a count only. Fake combined dataset."
+            f"Cells with fewer than {MIN_HEATMAP_STUDENTS} students are a count only. Combined workbook."
         ),
         destination,
         "First grade",
@@ -640,7 +698,7 @@ def draw_importance_chart(pipeline: Pipeline, destination: Path) -> None:
     )
     _footer(
         figure,
-        "Uses entry-term academics, first-year GPA, and the share of D, F, or W grades. Fake combined dataset.",
+        "Uses entry-term academics, first-year GPA, and the share of D, F, or W grades. Combined workbook.",
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(destination, dpi=140)
@@ -670,21 +728,29 @@ def print_retention_summary(students: pd.DataFrame) -> None:
         print(f"  {cohort_label(cohort)}: {kept} of {len(group)} ({kept / len(group):.1%})")
 
 
-def print_training_report(metrics: dict, pipeline: Pipeline, held_out: pd.DataFrame) -> None:
+def print_training_report(summary: dict, pipeline: Pipeline) -> None:
+    years = ", ".join(str(year) for year in summary["train_years"])
     print(
-        f"Students: {metrics['students']}  |  trained on {metrics['train_rows']}  |  "
-        f"tested on {metrics['test_rows']}"
+        f"Trained on {summary['train_students']} students from entry years through "
+        f"{summary['train_through_year']} ({years})."
     )
-    print(f"Retention rate: {metrics['retention_rate']:.1%}")
-    print(f"Held-out accuracy: {metrics['accuracy']:.1%}")
-    print(f"Held-out balanced accuracy: {metrics['balanced_accuracy']:.1%}")
-    print(f"Held-out ROC-AUC: {metrics['roc_auc']:.3f}")
+    print(f"Training retention rate: {summary['retention_rate']:.1%}")
     print(
-        "A 50% cutoff predicts that a student does not return. "
-        "On this file the grade gaps are small, so most scores stay below that cutoff."
+        f"Held out for testing: {summary['test_students']} students from {summary['test_year']} "
+        f"({summary['test_labeled']} with a retention flag)."
     )
-    print("\nClassification report (positive class = not retained):")
-    print(metrics["report"].rstrip())
+    if summary["test_students"] and summary["test_labeled"] == 0:
+        print(
+            "That cohort is in the workbook, and it is not used in the fit. "
+            "Its fall-to-fall flag is blank because the next fall is not in the extract yet."
+        )
+    if summary["unused_students"]:
+        later = ", ".join(str(year) for year in summary["unused_years"]) or "unknown entry year"
+        print(
+            f"Not used: {summary['unused_students']} students from {later}. "
+            "Those rows are outside the training window and are not the test year."
+        )
+    print("This step fits the model only. Score the held-out year with test-model.py.")
 
     print("\nStrongest features:")
     for name, score in grouped_importances(pipeline):
@@ -695,27 +761,10 @@ def print_training_report(metrics: dict, pipeline: Pipeline, held_out: pd.DataFr
         percent = risk_percent(pipeline, student)
         print(f"  {label}: {percent:.1f}% likelihood of not returning")
 
-    ranked = held_out.sort_values("not_retained_likelihood_pct", ascending=False)
-    print("\nHighest held-out likelihoods of not returning:")
-    _print_held_out(ranked.head(3))
-    print("Lowest held-out likelihoods of not returning:")
-    _print_held_out(ranked.tail(3))
-
-
-def _print_held_out(frame: pd.DataFrame) -> None:
-    for _, row in frame.iterrows():
-        outcome = "not retained" if row["not_retained"] else "retained"
-        gpa = row["first_term_gpa"]
-        gpa_text = f"{gpa:.2f}" if pd.notna(gpa) else "n/a"
-        print(
-            f"  {row[ID_COLUMN]}: {row['not_retained_likelihood_pct']:.1f}%  "
-            f"first-term GPA {gpa_text}, {int(row['first_term_dfw'])} first-term D/F/W, actual {outcome}"
-        )
-
 
 def score_student(data_path: Path, model_path: Path, student_id: str) -> None:
     rows = load_course_rows(data_path)
-    students = student_table(rows)
+    students = student_table(rows, labeled_only=False)
     key = student_id.strip().upper()
     matches = students[students[ID_COLUMN].str.upper() == key]
     if matches.empty:
@@ -724,9 +773,13 @@ def score_student(data_path: Path, model_path: Path, student_id: str) -> None:
     pipeline = load_pipeline(model_path, data_path)
     student = matches.iloc[0]
     percent = risk_percent(pipeline, student)
-    outcome = "retained" if int(student["retained"]) == 1 else "not retained"
     print(f"Student {student[ID_COLUMN]}: {percent:.1f}% likelihood of not returning next fall")
-    print(f"Actual fall-to-fall outcome in the file: {outcome}")
+    flag = student["retained"]
+    if pd.notna(flag) and float(flag) in (0.0, 1.0):
+        outcome = "retained" if int(flag) == 1 else "not retained"
+        print(f"Actual fall-to-fall outcome in the file: {outcome}")
+    else:
+        print("Actual fall-to-fall outcome is not in the file yet.")
 
 
 def student_from_json(payload: str) -> dict:
@@ -739,12 +792,27 @@ def student_from_json(payload: str) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Estimate fall-to-fall retention risk from the fake combined dataset."
+        description=(
+            "Train a fall-to-fall retention model on entry years through 2024. "
+            "The 2025 cohort is left for test-model.py."
+        )
     )
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="Path to the combined workbook.")
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL, help="Where to save or load the model.")
+    parser.add_argument(
+        "--train-through-year",
+        type=int,
+        default=TRAIN_THROUGH_YEAR,
+        help="Last entry year included in the fit. Default: 2024.",
+    )
+    parser.add_argument(
+        "--test-year",
+        type=int,
+        default=TEST_YEAR,
+        help="Entry year held out of the fit. Default: 2025.",
+    )
     subparsers = parser.add_subparsers(dest="command")
-    subparsers.add_parser("train", help="Train on the workbook and write retention charts.")
+    subparsers.add_parser("train", help="Train on entry years through 2024 and write retention charts.")
 
     predict = subparsers.add_parser("predict", help="Score one student from the workbook or a JSON profile.")
     predict.add_argument("--student-id", help="Student id from the combined workbook.")
@@ -767,11 +835,15 @@ def main() -> None:
         score_student(args.data, args.model, args.student_id)
         return
 
-    pipeline, metrics, held_out, rows = train(args.data, args.model)
-    students = student_table(rows)
+    pipeline, summary, students, rows = train(
+        args.data,
+        args.model,
+        train_through_year=args.train_through_year,
+        test_year=args.test_year,
+    )
     print_retention_summary(students)
     print()
-    print_training_report(metrics, pipeline, held_out)
+    print_training_report(summary, pipeline)
     charts = write_charts(students, rows, pipeline)
     print(f"\nSaved model to {args.model}")
     for chart in charts:

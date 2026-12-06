@@ -29,7 +29,7 @@ def read_student_id() -> str:
 def main() -> None:
     student_id = read_student_id()
     if not student_id:
-        raise SystemExit("Enter a student ID from the fake combined workbook.")
+        raise SystemExit("Enter a student ID from the combined workbook.")
     _model.score_student(_model.DEFAULT_DATA, _model.DEFAULT_MODEL, student_id)
 
 
