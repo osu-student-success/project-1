@@ -28,10 +28,10 @@ jobs:
         run: python generate-dataset.py
 
       - name: Train the model
-        run: python dropout-model.py
-
-      - name: Score a sample student
-        run: python predict-student.py 0032EDDD788EE3CA
+        run: python dropout-model.py --train-through-year 2023 --test-year 2024
 
       - name: Test model
         run: python test-model.py
+
+      - name: Score a sample student
+        run: python predict-student.py 0032EDDD788EE3CA
