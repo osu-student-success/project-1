@@ -6,15 +6,20 @@ Before contributing, make sure you have access to the project repository and the
 
 Our project is an AI-powered student success intelligence platform. It uses historical institutional and academic data to identify factors associated with student outcomes, predict academic risk, and provide useful insights through visualizations and decision-support tools.
 
-### Requirements
+### Requirements (As of 12/6/2026)
 
 - Git
 - Access to the project repository
 - Python (for data processing and machine learning components)
-- Any additional dependencies documented by the component you are working on
-
-The exact Python version, package manager, and additional development dependencies will be documented once the development environment is finalized.
-
+- pandas
+- numpy
+- matplotlib
+- seaborn
+- scipy
+- scikit-learn
+- joblib
+- openpyxl
+- xlsxwriter
 
 ### Getting Started
 
@@ -31,7 +36,6 @@ The following commands are the planned standard interface for local checks:
 | Check | Command | Purpose |
 |---|---|---|
 | Tests | `make test` | Run the project's automated test suite. |
-| Lint | `make lint` | Identify code quality and style issues. |
 
 
 **Implementation status:** These commands will be added as the project's development tooling is established.
@@ -134,18 +138,15 @@ A contribution is considered complete when it meets the following requirements.
 | Code Review | At least one other team member approves the pull request. | GitHub branch protection rules. |
 | CI | All required continuous integration checks pass. | GitHub Actions required status checks. |
 
-### Planned Implementation
+### Planned Implementation (As of 12/6/2026)
 
 Some of these checks may not exist during the initial development stages. The following implementation plan establishes how they will be introduced.
 
 | Gate | Implementation | Target Sprint | Owner |
 |---|---|---|---|
 | Automated testing | Establish test suite and `make test` command. Add GitHub Actions test job. | Sprint 2 | Testing lead |
-| Linting | Configure linting tool and `make lint` command. Add CI job. | Sprint 2 | Code quality lead |
-| Formatting | Configure formatter and `make format-check` command. Add CI job. | Sprint 2 | Code quality lead |
 | Pull request approval | Require one approval before merging through GitHub branch protection. | Sprint 2 | Repository administrator |
 | Documentation | Establish documentation review as part of the pull request template and review process. | Sprint 2 | Documentation lead |
-| Security | Add dependency and secret scanning through GitHub Actions. Add `make security` command. | Sprint 3 | Security lead |
 | Required CI checks | Configure GitHub Actions to run all required checks and block merging when they fail. | Sprint 3 | Repository administrator |
 
 Until each gate is implemented, the team is responsible for manually following the corresponding requirement.
