@@ -91,7 +91,6 @@ Follow the checks and standards documented in `CONTRIBUTING.md`.
 Before considering a change complete:
 
 - Run the relevant tests.
-- Check for linting and formatting issues.
 - Verify that existing functionality has not been broken.
 - Add or update tests when introducing new functionality.
 - Update documentation when necessary.
